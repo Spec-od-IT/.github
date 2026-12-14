@@ -1,0 +1,181 @@
+name: Build image
+description: >-
+  Builds a Docker image for linux/amd64 on the shared BuildKit builder when the
+  runner provides one (BUILDKIT_ENDPOINT + client certificates), otherwise on a
+  local builder. Pushes the immutable tags first, checks the image platform,
+  then adds the moving tags.
+
+inputs:
+  context:
+    description: Build context.
+    default: .
+  file:
+    description: Dockerfile path (defaults to <context>/Dockerfile).
+    default: ""
+  target:
+    description: Build stage to stop at.
+    default: ""
+  tags:
+    description: Immutable tags to push, one per line (e.g. the commit SHA tag).
+    required: true
+  extra-tags:
+    description: Moving tags (latest, beta, ...) added only after the platform check, one per line.
+    default: ""
+  labels:
+    description: Image labels, one per line.
+    default: ""
+  build-args:
+    description: Build arguments, one per line. Do not pass secrets here; use `secrets`.
+    default: ""
+  secrets:
+    description: Build secrets (id=value), one per line, mounted with RUN --mount=type=secret.
+    default: ""
+  push:
+    description: Push the image (false builds only).
+    default: "true"
+  load:
+    description: Load the image into the runner's Docker (for a later docker run / save).
+    default: "false"
+  platforms:
+    description: Target platforms.
+    default: linux/amd64
+  provenance:
+    description: Provenance attestation (buildx default when empty).
+    default: ""
+  fallback-cache-ref:
+    description: >-
+      Registry cache ref used only when the shared builder is unavailable
+      (e.g. ghcr.io/org/image:buildcache). Empty disables the fallback cache.
+    default: ""
+  certs-dir:
+    description: Where the runner keeps the builder's client certificates.
+    default: /etc/buildkit-certs
+
+outputs:
+  builder-mode:
+    description: remote or local.
+    value: ${{ steps.mode.outputs.mode }}
+  digest:
+    description: Image digest.
+    value: ${{ steps.build.outputs.digest }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find the shared builder
+      id: probe
+      shell: bash
+      env:
+        CERTS: ${{ inputs.certs-dir }}
+      run: |
+        endpoint="${BUILDKIT_ENDPOINT:-}"
+        if [ -n "$endpoint" ] && [ -f "$CERTS/ca.pem" ] && [ -f "$CERTS/cert.pem" ] && [ -f "$CERTS/key.pem" ]; then
+          host="${endpoint#*://}"; host="${host%%:*}"
+          {
+            echo "available=true"
+            echo "endpoint=$endpoint"
+            echo "servername=$host"
+          } >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::No shared builder on this runner; building locally."
+        fi
+
+    - name: Connect to the shared builder
+      id: remote
+      if: steps.probe.outputs.available == 'true'
+      continue-on-error: true
+      uses: docker/setup-buildx-action@v4
+      with:
+        driver: remote
+        endpoint: ${{ steps.probe.outputs.endpoint }}
+        driver-opts: |
+          cacert=${{ inputs.certs-dir }}/ca.pem
+          cert=${{ inputs.certs-dir }}/cert.pem
+          key=${{ inputs.certs-dir }}/key.pem
+          servername=${{ steps.probe.outputs.servername }}
+
+    - name: Local builder (fallback)
+      id: local
+      if: steps.probe.outputs.available != 'true' || steps.remote.outcome != 'success'
+      uses: docker/setup-buildx-action@v4
+
+    - name: Builder mode
+      id: mode
+      shell: bash
+      env:
+        REMOTE_OK: ${{ steps.remote.outcome == 'success' }}
+        REMOTE_NAME: ${{ steps.remote.outputs.name }}
+        LOCAL_NAME: ${{ steps.local.outputs.name }}
+        CACHE_REF: ${{ inputs.fallback-cache-ref }}
+      run: |
+        if [ "$REMOTE_OK" = "true" ]; then
+          echo "mode=remote" >> "$GITHUB_OUTPUT"
+          echo "builder=$REMOTE_NAME" >> "$GITHUB_OUTPUT"
+          echo "Building on the shared builder."
+        else
+          echo "mode=local" >> "$GITHUB_OUTPUT"
+          echo "builder=$LOCAL_NAME" >> "$GITHUB_OUTPUT"
+          if [ -n "$CACHE_REF" ]; then
+            echo "cache-from=type=registry,ref=$CACHE_REF" >> "$GITHUB_OUTPUT"
+            echo "cache-to=type=registry,ref=$CACHE_REF,mode=max,image-manifest=true,oci-mediatypes=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "::warning::Shared builder unavailable; building locally."
+        fi
+
+    - name: Build
+      id: build
+      uses: docker/build-push-action@v7
+      with:
+        builder: ${{ steps.mode.outputs.builder }}
+        context: ${{ inputs.context }}
+        file: ${{ inputs.file }}
+        target: ${{ inputs.target }}
+        platforms: ${{ inputs.platforms }}
+        tags: ${{ inputs.tags }}
+        labels: ${{ inputs.labels }}
+        build-args: ${{ inputs.build-args }}
+        secrets: ${{ inputs.secrets }}
+        push: ${{ inputs.push == 'true' }}
+        load: ${{ inputs.load == 'true' }}
+        provenance: ${{ inputs.provenance }}
+        cache-from: ${{ steps.mode.outputs.cache-from }}
+        cache-to: ${{ steps.mode.outputs.cache-to }}
+
+    - name: Check the image platform
+      if: inputs.push == 'true'
+      shell: bash
+      env:
+        TAGS: ${{ inputs.tags }}
+        PLATFORMS: ${{ inputs.platforms }}
+      run: |
+        first=$(printf '%s\n' "$TAGS" | sed '/^\s*$/d' | head -1 | xargs)
+        raw=$(docker buildx imagetools inspect "$first" --raw)
+        found=$(printf '%s' "$raw" | jq -r '
+          if .manifests then [.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)/\(.platform.architecture)"] | unique | join(",")
+          else "single" end')
+        if [ "$found" = "single" ]; then
+          found=$(docker buildx imagetools inspect "$first" --format '{{json .Image}}' | jq -r '"\(.os)/\(.architecture)"')
+        fi
+        echo "Image $first platforms: $found (expected: $PLATFORMS)"
+        for want in $(printf '%s' "$PLATFORMS" | tr ',' ' '); do
+          case ",$found," in *",$want,"*) ;; *) echo "::error::Image lacks $want"; exit 1;; esac
+        done
+        for got in $(printf '%s' "$found" | tr ',' ' '); do
+          case ",$PLATFORMS," in *",$got,"*) ;; *) echo "::error::Image has an unexpected platform $got"; exit 1;; esac
+        done
+
+    - name: Add moving tags
+      if: inputs.push == 'true' && inputs.extra-tags != ''
+      shell: bash
+      env:
+        TAGS: ${{ inputs.tags }}
+        EXTRA: ${{ inputs.extra-tags }}
+      run: |
+        first=$(printf '%s\n' "$TAGS" | sed '/^\s*$/d' | head -1 | xargs)
+        args=()
+        while IFS= read -r tag; do
+          tag=$(printf '%s' "$tag" | xargs)
+          [ -n "$tag" ] && args+=(-t "$tag")
+        done <<< "$EXTRA"
+        docker buildx imagetools create "${args[@]}" "$first"
